@@ -14,12 +14,14 @@
   - 依月份篩選，顯示該月合計，也可以把篩選結果匯出成 CSV
   - 每筆可以加備註；時段跟別筆重疊時會先提醒
   - 新增、修改、刪除都可以復原
+  - 設定月薪後，依勞基法估算加班費
   - 跟著系統的淺色 / 深色模式自動切換
   - 視窗拉大拉小時，文字和排版會跟著縮放
 """
 
 import csv
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -27,12 +29,12 @@ import sys
 import tkinter as tk
 import tkinter.font as tkfont
 from datetime import date, datetime, timedelta
+from fractions import Fraction
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 APP_TITLE = "加班紀錄"
-FIELDS = ["日期", "開始", "結束", "時數", "備註"]
-EXPORT_FIELDS = ["日期", "星期", "開始", "結束", "時數", "備註"]
+FIELDS = ["日期", "開始", "結束", "時數", "類別", "備註"]
 WEEKDAYS = "一二三四五六日"
 ALL_MONTHS = "全部月份"
 HINT = "日期可打 12/17 或 1217，時間可打 18:30 或 1830，打完按 Enter 就會新增。"
@@ -42,6 +44,19 @@ if getattr(sys, "frozen", False):
 else:
     APP_DIR = Path(__file__).resolve().parent
 DATA_FILE = APP_DIR / "加班紀錄.csv"
+SETTINGS_FILE = APP_DIR / "加班設定.json"
+
+# 日子的類別，加班費算法各不相同
+WORKDAY, RESTDAY, HOLIDAY, REGULAR_OFF = KINDS = ("平日", "休息日", "國定假日", "例假")
+
+# 落在週一到週五的國定假日（含補假）。假日碰到週六、週日時，補假那天才算國定假日。
+# 依《紀念日及節日實施條例》和人事行政總處公布的日曆表，每年公布後要補上新的一年。
+HOLIDAYS = {
+    2026: ("0101 0216 0217 0218 0219 0220 0227 0403 0406 0501 0619 0925 0928 "
+           "1009 1026 1225").split(),
+    2027: ("0101 0204 0205 0208 0209 0210 0301 0405 0406 0430 0609 0915 0928 "
+           "1011 1025 1224 1231").split(),
+}
 
 
 # ----------------------------------------------------------------------------
@@ -51,13 +66,14 @@ DATA_FILE = APP_DIR / "加班紀錄.csv"
 class Record:
     """一筆加班紀錄。start / end 是從 00:00 起算的分鐘數。"""
 
-    __slots__ = ("day", "start", "end", "note")
+    __slots__ = ("day", "start", "end", "note", "kind")
 
-    def __init__(self, day, start, end, note=""):
+    def __init__(self, day, start, end, note="", kind=None):
         self.day = day
         self.start = start
         self.end = end
         self.note = note
+        self.kind = kind if kind in KINDS else guess_kind(day)
 
     @property
     def minutes(self):
@@ -157,6 +173,111 @@ def fmt_span(r):
     return f"{fmt_date(r.day)} {fmt_time(r.start)} ~ {fmt_time(r.end)}"
 
 
+def guess_kind(day):
+    """依日期猜類別：週六休息日、週日例假、國定假日看上面的表，其他是平日。"""
+    if day.weekday() == 6:
+        return REGULAR_OFF
+    if day.weekday() == 5:
+        return RESTDAY
+    return HOLIDAY if f"{day:%m%d}" in HOLIDAYS.get(day.year, ()) else WORKDAY
+
+
+# ---- 加班費 ----------------------------------------------------------------
+#
+# 平日每小時工資額 = 月薪 / 30 / 8。以下是月薪制「另外加發」的金額，勞基法的最低標準：
+#   平日      前 2 小時 4/3 倍，之後 5/3 倍                         （第 24 條第 1 項）
+#   休息日    前 2 小時 4/3 倍，第 3 到 8 小時 5/3 倍，之後 8/3 倍  （第 24 條第 2 項）
+#   國定假日  8 小時內一律加發一日工資，第 9、10 小時 4/3 倍，之後 5/3 倍（第 39 條）
+#   例假      8 小時內一律加發一日工資，之後 2 倍，另外要補假一天    （第 40 條）
+# 倍數用分數算，不用 1.34、1.67，也不會因為捨去小數而少算。
+
+def day_pay(kind, minutes, salary):
+    """同一天、同一類別的加班總分鐘數換算成加班費（還沒四捨五入）。"""
+    if minutes <= 0:
+        return Fraction(0)
+    h = Fraction(minutes, 60)
+
+    def between(low, high=24):
+        return max(Fraction(0), min(h, high) - low)
+
+    if kind == WORKDAY:
+        units = between(0, 2) * Fraction(4, 3) + between(2) * Fraction(5, 3)
+    elif kind == RESTDAY:
+        units = (between(0, 2) * Fraction(4, 3) + between(2, 8) * Fraction(5, 3)
+                 + between(8) * Fraction(8, 3))
+    elif kind == HOLIDAY:
+        units = 8 + between(8, 10) * Fraction(4, 3) + between(10) * Fraction(5, 3)
+    else:
+        units = 8 + between(8) * 2
+    return units * Fraction(salary, 240)
+
+
+def calc_pays(records, salaries):
+    """算出每一筆的加班費，回傳 {id(紀錄): 金額}。
+
+    一天有好幾筆時，時數要接著累計才知道落在哪一段倍數，所以每筆的金額是
+    「加上這筆之後的當日總額」減去「加上之前的」。跨午夜的整筆算在開始那天。
+    """
+    pays, worked = {}, {}
+    for r in sorted(records, key=lambda r: (r.day, r.start)):
+        salary = salary_for(salaries, r.day)
+        if salary is None:
+            continue
+        key = (r.day, r.kind)
+        before = worked.get(key, 0)
+        worked[key] = before + r.minutes
+        pays[id(r)] = (day_pay(r.kind, worked[key], salary)
+                       - day_pay(r.kind, before, salary))
+    return pays
+
+
+def salary_for(salaries, day):
+    """那個月適用的月薪。比最早的設定還早的月份，就用最早那筆。沒設定回傳 None。"""
+    if not salaries:
+        return None
+    month = f"{day:%Y-%m}"
+    started = [m for m in salaries if m <= month]
+    return salaries[max(started) if started else min(salaries)]
+
+
+def parse_salary(text):
+    """接受 36000、36,000、36k。"""
+    t = text.strip().lower().replace(",", "").replace("，", "").replace("元", "").strip()
+    value = int(Fraction(t[:-1]) * 1000) if t.endswith("k") else int(t)
+    if not 1000 <= value <= 10_000_000:
+        raise ValueError("bad salary")
+    return value
+
+
+def parse_month(text):
+    """2026/12、2026-12、2026年12月 轉成 '2026-12'。"""
+    t = text.strip().replace("年", "/").replace("月", "").replace("-", "/").replace(" ", "")
+    y, m = t.split("/")
+    return f"{date(int(y), int(m), 1):%Y-%m}"
+
+
+def fmt_money(amount):
+    return f"{int(amount + Fraction(1, 2)):,} 元"
+
+
+def load_salaries(path=None):
+    """讀月薪設定，格式是 {"2026-12": 36000}，代表從那個月開始適用。"""
+    path = path or SETTINGS_FILE
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))["月薪"]
+        return {parse_month(m): parse_salary(str(v)) for m, v in raw.items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def save_salaries(salaries, path=None):
+    path = path or SETTINGS_FILE
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"月薪": dict(sorted(salaries.items()))},
+                              ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def clean_note(text):
     """備註只留一行，連續空白併成一個。"""
     return " ".join((text or "").split())
@@ -185,7 +306,8 @@ def load_records(path=None):
         except (KeyError, ValueError, TypeError, AttributeError):
             skipped += 1
             continue
-        records.append(Record(day, start, end, clean_note(row.get("備註"))))
+        records.append(Record(day, start, end, clean_note(row.get("備註")),
+                              (row.get("類別") or "").strip()))
     return records, skipped
 
 
@@ -207,19 +329,24 @@ def save_records(records, path=None):
         w.writerow(FIELDS)
         for r in sorted(records, key=lambda r: (r.day, r.start)):
             w.writerow([r.day.isoformat(), fmt_time(r.start), fmt_time(r.end),
-                        fmt_hours(r.minutes), r.note])
+                        fmt_hours(r.minutes), r.kind, r.note])
     os.replace(tmp, path)
 
 
-def export_records(records, path):
-    """匯出給別人看的 CSV：由舊到新，最後一列是合計。"""
+def export_records(records, path, pays=None):
+    """匯出給別人看的 CSV：由舊到新，最後一列是合計。有算加班費才多一欄。"""
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow(EXPORT_FIELDS)
+        money = (lambda *amounts: [int(sum(amounts) + Fraction(1, 2))]) if pays else (
+            lambda *amounts: [])
+        w.writerow(["日期", "星期", "類別", "開始", "結束", "時數"]
+                   + (["加班費"] if pays else []) + ["備註"])
         for r in sorted(records, key=lambda r: (r.day, r.start)):
-            w.writerow([fmt_date(r.day), WEEKDAYS[r.day.weekday()], fmt_time(r.start),
-                        fmt_time(r.end), fmt_hours(r.minutes), r.note])
-        w.writerow(["合計", "", "", "", fmt_hours(sum(r.minutes for r in records)), ""])
+            w.writerow([fmt_date(r.day), WEEKDAYS[r.day.weekday()], r.kind, fmt_time(r.start),
+                        fmt_time(r.end), fmt_hours(r.minutes)]
+                       + money(pays[id(r)] if pays else 0) + [r.note])
+        w.writerow(["合計", "", "", "", "", fmt_hours(sum(r.minutes for r in records))]
+                   + money(*(pays[id(r)] for r in records) if pays else ()) + [""])
 
 
 # ----------------------------------------------------------------------------
@@ -324,6 +451,9 @@ class App:
     def __init__(self, root):
         self.root = root
         self.records, self.skipped = load_records()
+        self.salaries = load_salaries()
+        self.pays = {}               # id(紀錄) -> 加班費
+        self.kind_touched = False    # 使用者自己選過類別，就不再跟著日期改
         self.undo_stack = []         # [(做了什麼, 做之前的紀錄清單)]
         self.sort_key = "date"       # "date" 或 "hours"
         self.sort_desc = True        # 預設新的在上面
@@ -376,6 +506,8 @@ class App:
         head = self._gap(ttk.Frame(self.outer, style="App.TFrame"), (0, 14))
         head.pack(fill="x")
         ttk.Label(head, text=APP_TITLE, style="Title.TLabel").pack(side="left")
+        ttk.Button(head, text="月薪設定", width=8, command=self.open_salary).pack(
+            side="left", padx=(16, 0))
         self.month_sum = ttk.Label(head, style="Big.TLabel")
         self.month_sum.pack(side="right")
         self.month_sum_caption = ttk.Label(head, text="本月合計", style="Muted.TLabel")
@@ -391,6 +523,7 @@ class App:
         self.start_var = tk.StringVar()
         self.end_var = tk.StringVar()
         self.note_var = tk.StringVar()
+        self.kind_var = tk.StringVar(value=guess_kind(date.today()))
 
         labels = ("日期", "開始時間", "結束時間", "時數")
         for col, text in enumerate(labels):
@@ -402,6 +535,11 @@ class App:
         self.end_entry = ttk.Entry(self.form, textvariable=self.end_var, font=self.fonts["base"])
         note_row = ttk.Frame(self.form, style="CardInner.TFrame")
         note_row.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(10, 0))
+        ttk.Label(note_row, text="類別", style="CardMuted.TLabel").pack(side="left", padx=(0, 10))
+        self.kind_box = ttk.Combobox(note_row, textvariable=self.kind_var, state="readonly",
+                                     values=KINDS, width=8, font=self.fonts["base"])
+        self.kind_box.pack(side="left", padx=(0, 16))
+        self.kind_box.bind("<<ComboboxSelected>>", self._on_kind_selected)
         ttk.Label(note_row, text="備註", style="CardMuted.TLabel").pack(side="left", padx=(0, 10))
         self.note_entry = ttk.Entry(note_row, textvariable=self.note_var, font=self.fonts["base"])
         self.note_entry.pack(side="left", fill="x", expand=True)
@@ -424,6 +562,7 @@ class App:
         self.status = ttk.Label(self.form, text=HINT, style="CardMuted.TLabel")
         self.status.grid(row=3, column=0, columnspan=5, sticky="w", pady=(10, 0))
 
+        self.date_var.trace_add("write", self._suggest_kind)
         self.start_var.trace_add("write", self._update_preview)
         self.end_var.trace_add("write", self._update_preview)
         self._update_preview()
@@ -458,7 +597,7 @@ class App:
         self.table.rowconfigure(0, weight=1)
         self.table.columnconfigure(0, weight=1)
 
-        self.tree = ttk.Treeview(self.table, columns=("date", "time", "hours", "note"),
+        self.tree = ttk.Treeview(self.table, columns=("date", "kind", "time", "hours", "pay", "note"),
                                  show="headings", selectmode="extended", height=4)
         self.tree.grid(row=0, column=0, sticky="nsew", padx=1, pady=1)
         scroll = ttk.Scrollbar(self.table, orient="vertical", command=self.tree.yview)
@@ -468,11 +607,15 @@ class App:
         self.tree.heading("date", command=lambda: self.sort_by("date"))
         self.tree.heading("time", text="時間")
         self.tree.heading("hours", command=lambda: self.sort_by("hours"))
+        self.tree.heading("kind", text="類別")
+        self.tree.heading("pay", text="加班費")
         self.tree.heading("note", text="備註", anchor="w")
-        self.tree.column("date", anchor="center", width=200, minwidth=140)
-        self.tree.column("time", anchor="center", width=220, minwidth=170)
-        self.tree.column("hours", anchor="center", width=130, minwidth=90)
-        self.tree.column("note", anchor="w", width=230, minwidth=100)
+        self.tree.column("date", anchor="center", width=165, minwidth=130)
+        self.tree.column("kind", anchor="center", width=90, minwidth=70)
+        self.tree.column("time", anchor="center", width=185, minwidth=140)
+        self.tree.column("hours", anchor="center", width=105, minwidth=80)
+        self.tree.column("pay", anchor="center", width=105, minwidth=75)
+        self.tree.column("note", anchor="w", width=160, minwidth=70)
 
         self.tree.bind("<Double-1>", self._on_double_click)
         self.tree.bind("<Delete>", lambda e: self.delete_selected())
@@ -511,6 +654,7 @@ class App:
         s.configure("Title.TLabel", font=f["title"])
         s.configure("Big.TLabel", font=f["big"], foreground=c["accent"])
         s.configure("Muted.TLabel", foreground=c["muted"], font=f["small"])
+        s.configure("Error.TLabel", foreground=c["danger"], font=f["small"])
         s.configure("CardMuted.TLabel", background=c["card"], foreground=c["muted"],
                     font=f["small"])
         s.configure("CardError.TLabel", background=c["card"], foreground=c["danger"],
@@ -581,14 +725,15 @@ class App:
                          ("selectBackground", c["accent"]),
                          ("selectForeground", c["accent_fg"])):
             self.root.option_add(f"*TCombobox*Listbox.{opt}", val)
-        try:
-            popdown = self.root.tk.eval(f"ttk::combobox::PopdownWindow {self.month_box}")
-            self.root.tk.call(f"{popdown}.f.l", "configure",
-                              "-background", c["field"], "-foreground", c["text"],
-                              "-selectbackground", c["accent"],
-                              "-selectforeground", c["accent_fg"])
-        except tk.TclError:
-            pass
+        for box in (self.month_box, self.kind_box):
+            try:
+                popdown = self.root.tk.eval(f"ttk::combobox::PopdownWindow {box}")
+                self.root.tk.call(f"{popdown}.f.l", "configure",
+                                  "-background", c["field"], "-foreground", c["text"],
+                                  "-selectbackground", c["accent"],
+                                  "-selectforeground", c["accent_fg"])
+            except tk.TclError:
+                pass
 
         self.root.update_idletasks()
         set_windows_titlebar(self.root, dark)
@@ -656,6 +801,9 @@ class App:
         if self.month_var.get() not in values:
             self.month_var.set(ALL_MONTHS)
 
+        self.pays = calc_pays(self.records, self.salaries)
+        self.tree.configure(displaycolumns=[
+            c for c in self.tree["columns"] if c != "pay" or self.salaries])
         rows = self.visible_records()
         self.tree.delete(*self.tree.get_children())
         self.row_map = {}
@@ -665,8 +813,9 @@ class App:
                 span += "（隔日）"
             iid = self.tree.insert(
                 "", "end", tags=("odd" if i % 2 else "even",),
-                values=(f"{fmt_date(r.day)}（{WEEKDAYS[r.day.weekday()]}）", span,
-                        f"{fmt_hours(r.minutes)} 小時", r.note))
+                values=(f"{fmt_date(r.day)}（{WEEKDAYS[r.day.weekday()]}）", r.kind,
+                        span, f"{fmt_hours(r.minutes)} 小時",
+                        fmt_money(self.pays[id(r)]) if self.salaries else "", r.note))
             self.row_map[iid] = r
             if r is select:
                 self.tree.selection_set(iid)
@@ -685,15 +834,22 @@ class App:
         else:
             self.sort_btn.configure(text="時數：多到少 ▼" if self.sort_desc else "時數：少到多 ▲")
 
-        total = sum(r.minutes for r in rows)
-        scope = self.month_var.get()
-        self.footer.configure(text=f"{scope}：共 {len(rows)} 筆，合計 {fmt_hours(total)} 小時")
+        text = f"{self.month_var.get()}：共 {len(rows)} 筆，合計 {self._total_text(rows, '，加班費 ')}"
+        if self.salaries:
+            text += "（稅前估算）"
+        self.footer.configure(text=text)
 
         today = date.today()
-        this_month = sum(r.minutes for r in self.records
-                         if (r.day.year, r.day.month) == (today.year, today.month))
-        self.month_sum.configure(text=f"{fmt_hours(this_month)} 小時")
+        this_month = [r for r in self.records
+                      if (r.day.year, r.day.month) == (today.year, today.month)]
+        self.month_sum.configure(text=self._total_text(this_month, "  "))
         self._update_buttons()
+
+    def _total_text(self, rows, sep):
+        text = f"{fmt_hours(sum(r.minutes for r in rows))} 小時"
+        if self.salaries:
+            text += sep + fmt_money(sum((self.pays[id(r)] for r in rows), Fraction(0)))
+        return text
 
     def _update_buttons(self):
         n = len(self.tree.selection())
@@ -719,6 +875,18 @@ class App:
         self.refresh()
 
     # ---- 新增 / 修改 / 刪除 --------------------------------------------------
+
+    def _suggest_kind(self, *_):
+        if self.kind_touched:
+            return
+        try:
+            self.kind_var.set(guess_kind(parse_date(self.date_var.get())))
+        except ValueError:
+            pass
+
+    def _on_kind_selected(self, _event=None):
+        self.kind_touched = True
+        self.kind_box.selection_clear()
 
     def _update_preview(self, *_):
         try:
@@ -759,7 +927,8 @@ class App:
         if start == end:
             return self._fail("開始和結束時間一樣，算不出時數。", self.end_entry)
 
-        record = Record(day, start, end, clean_note(self.note_var.get()))
+        record = Record(day, start, end, clean_note(self.note_var.get()),
+                        self.kind_var.get())
         old = self.editing
         if not self._confirm_overlap(record, old):
             return
@@ -778,7 +947,8 @@ class App:
 
         self._clear_inputs(day)
         verb = "已新增" if old is None else "已修改"
-        self._say(f"{verb}：{fmt_span(record)}，{fmt_hours(record.minutes)} 小時。")
+        pay = f"，加班費約 {fmt_money(self.pays[id(record)])}" if self.salaries else ""
+        self._say(f"{verb}：{fmt_span(record)}，{fmt_hours(record.minutes)} 小時{pay}。")
         self.start_entry.focus_set()
 
     def _confirm_overlap(self, record, old):
@@ -796,6 +966,7 @@ class App:
             icon="warning", default="no", parent=self.root)
 
     def _clear_inputs(self, day):
+        self.kind_touched = False
         self.date_var.set(fmt_date(day))
         for var in (self.start_var, self.end_var, self.note_var):
             var.set("")
@@ -851,7 +1022,7 @@ class App:
                                  parent=self.root)
             return
         try:
-            export_records(rows, path)
+            export_records(rows, path, self.pays)
         except OSError as exc:
             messagebox.showerror(
                 APP_TITLE, f"匯出失敗：{exc}\n\n如果「{path.name}」正用 Excel 開著，"
@@ -873,6 +1044,80 @@ class App:
                 parent=self.root)
             return False
 
+    # ---- 月薪設定 ------------------------------------------------------------
+
+    def open_salary(self):
+        """月薪設定視窗。調薪時換個起始月份再存一次，之前的月份照舊薪資算。"""
+        win = tk.Toplevel(self.root, bg=self.c["bg"])
+        win.withdraw()
+        win.title("月薪設定")
+        win.transient(self.root)
+        win.resizable(False, False)
+        body = ttk.Frame(win, style="App.TFrame", padding=22)
+        body.pack(fill="both", expand=True)
+
+        this_month = f"{date.today():%Y/%m}"
+        current = salary_for(self.salaries, date.today())
+        salary_var = tk.StringVar(value="" if current is None else str(current))
+        month_var = tk.StringVar(value=this_month)
+        for row, (label, var) in enumerate((("月薪（元）", salary_var), ("從哪個月開始", month_var))):
+            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", pady=5)
+            entry = ttk.Entry(body, textvariable=var, font=self.fonts["base"], width=16)
+            entry.grid(row=row, column=1, sticky="ew", padx=(14, 0), pady=5)
+            if row == 0:
+                first = entry
+        body.columnconfigure(1, weight=1)
+
+        info = ("本薪加上每月固定的津貼（伙食、職務、全勤等）。\n"
+                "調薪時改成新的月份再存，之前的月份照舊薪資算。\n"
+                f"只存在這台電腦的「{SETTINGS_FILE.name}」。清空月薪會刪除設定。")
+        if self.salaries:
+            info += "\n\n目前設定：" + "".join(
+                f"\n{m.replace('-', '/')} 起  {v:,} 元" for m, v in sorted(self.salaries.items()))
+        ttk.Label(body, text=info, style="Muted.TLabel", justify="left").grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        error = ttk.Label(body, style="Error.TLabel")
+        error.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 8))
+
+        def save(_event=None):
+            salaries = {}
+            if salary_var.get().strip():
+                try:
+                    salary = parse_salary(salary_var.get())
+                except ValueError:
+                    return error.configure(text="月薪看不懂，請打像 36000 這樣。")
+                try:
+                    month = parse_month(month_var.get())
+                except ValueError:
+                    return error.configure(text=f"月份看不懂，請打像 {this_month} 這樣。")
+                salaries = {**self.salaries, month: salary}
+            try:
+                save_salaries(salaries)
+            except OSError as exc:
+                return error.configure(text=f"存檔失敗：{exc}")
+            self.salaries = salaries
+            win.destroy()
+            self.refresh()
+            self._say("月薪設定已儲存。" if salaries else "已清除月薪設定，不再顯示加班費。")
+
+        buttons = ttk.Frame(body, style="App.TFrame")
+        buttons.grid(row=4, column=0, columnspan=2, sticky="e")
+        ttk.Button(buttons, text="取消", width=6, command=win.destroy).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="儲存", width=6, style="Accent.TButton", command=save).pack(side="left")
+        win.bind("<Return>", save)
+        win.bind("<KP_Enter>", save)
+        win.bind("<Escape>", lambda e: win.destroy())
+
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_reqwidth()) // 2
+        win.geometry(f"+{max(0, x)}+{self.root.winfo_rooty() + 80}")
+        win.deiconify()
+        set_windows_titlebar(win, self.dark)
+        win.wait_visibility()
+        win.grab_set()
+        first.focus_set()
+        first.selection_range(0, "end")
+
     def _selected_records(self):
         return [self.row_map[i] for i in self.tree.selection() if i in self.row_map]
 
@@ -885,7 +1130,9 @@ class App:
         if len(chosen) != 1:
             return
         r = self.editing = chosen[0]
+        self.kind_touched = r.kind != guess_kind(r.day)
         self.date_var.set(fmt_date(r.day))
+        self.kind_var.set(r.kind)
         self.start_var.set(fmt_time(r.start))
         self.end_var.set(fmt_time(r.end))
         self.note_var.set(r.note)

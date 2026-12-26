@@ -2,6 +2,8 @@
 加班紀錄.csv
 加班紀錄.csv.tmp
 加班紀錄_*.csv
+加班設定.json
+加班設定.json.tmp
 
 __pycache__/
 *.pyc
