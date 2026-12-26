@@ -11,23 +11,28 @@
 功能：
   - 輸入日期、開始時間、結束時間，自動算時數（跨午夜會算到隔天）
   - 點欄位標題或排序按鈕切換升冪 / 降冪（日期、時數都可以排）
-  - 依月份篩選，顯示該月合計
+  - 依月份篩選，顯示該月合計，也可以把篩選結果匯出成 CSV
+  - 每筆可以加備註；時段跟別筆重疊時會先提醒
+  - 新增、修改、刪除都可以復原
   - 跟著系統的淺色 / 深色模式自動切換
   - 視窗拉大拉小時，文字和排版會跟著縮放
 """
 
 import csv
+import io
 import os
+import shutil
 import subprocess
 import sys
 import tkinter as tk
 import tkinter.font as tkfont
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 APP_TITLE = "加班紀錄"
-FIELDS = ["日期", "開始", "結束", "時數"]
+FIELDS = ["日期", "開始", "結束", "時數", "備註"]
+EXPORT_FIELDS = ["日期", "星期", "開始", "結束", "時數", "備註"]
 WEEKDAYS = "一二三四五六日"
 ALL_MONTHS = "全部月份"
 HINT = "日期可打 12/17 或 1217，時間可打 18:30 或 1830，打完按 Enter 就會新增。"
@@ -46,12 +51,13 @@ DATA_FILE = APP_DIR / "加班紀錄.csv"
 class Record:
     """一筆加班紀錄。start / end 是從 00:00 起算的分鐘數。"""
 
-    __slots__ = ("day", "start", "end")
+    __slots__ = ("day", "start", "end", "note")
 
-    def __init__(self, day, start, end):
+    def __init__(self, day, start, end, note=""):
         self.day = day
         self.start = start
         self.end = end
+        self.note = note
 
     @property
     def minutes(self):
@@ -61,6 +67,12 @@ class Record:
     @property
     def overnight(self):
         return self.end < self.start
+
+    def overlaps(self, other):
+        """兩筆的時段有沒有重疊。頭尾剛好相接不算，跨午夜的會算到隔天。"""
+        a = self.day.toordinal() * 1440 + self.start
+        b = other.day.toordinal() * 1440 + other.start
+        return a < b + other.minutes and b < a + self.minutes
 
     @property
     def month_label(self):
@@ -141,22 +153,49 @@ def fmt_date(day):
     return f"{day.year}/{day.month:02d}/{day.day:02d}"
 
 
+def fmt_span(r):
+    return f"{fmt_date(r.day)} {fmt_time(r.start)} ~ {fmt_time(r.end)}"
+
+
+def clean_note(text):
+    """備註只留一行，連續空白併成一個。"""
+    return " ".join((text or "").split())
+
+
 def load_records(path=None):
+    """讀 CSV，回傳 (紀錄清單, 看不懂而略過的列數)。"""
     path = path or DATA_FILE
-    records = []
+    records, skipped = [], 0
     if not path.exists():
-        return records
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        for row in csv.DictReader(f):
-            try:
-                day = parse_date(row["日期"])
-                start = parse_time(row["開始"])
-                end = parse_time(row["結束"])
-            except (KeyError, ValueError, TypeError):
-                continue  # 壞掉的列直接略過
-            if start != end:
-                records.append(Record(day, start, end))
-    return records
+        return records, skipped
+    data = path.read_bytes()
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("cp950", errors="replace")  # 舊版 Excel 會另存成 Big5
+    for row in csv.DictReader(io.StringIO(text, newline="")):
+        if not any(row.values()):
+            continue  # Excel 留下的空白列
+        try:
+            day = parse_date(row["日期"])
+            start = parse_time(row["開始"])
+            end = parse_time(row["結束"])
+            if start == end:
+                raise ValueError("empty span")
+        except (KeyError, ValueError, TypeError, AttributeError):
+            skipped += 1
+            continue
+        records.append(Record(day, start, end, clean_note(row.get("備註"))))
+    return records, skipped
+
+
+def backup_file(path=None):
+    """把目前的資料檔複製一份，檔名加上時間。"""
+    path = path or DATA_FILE
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = path.with_name(f"{path.stem}_備份_{stamp}{path.suffix}")
+    shutil.copy2(path, target)
+    return target
 
 
 def save_records(records, path=None):
@@ -168,8 +207,19 @@ def save_records(records, path=None):
         w.writerow(FIELDS)
         for r in sorted(records, key=lambda r: (r.day, r.start)):
             w.writerow([r.day.isoformat(), fmt_time(r.start), fmt_time(r.end),
-                        fmt_hours(r.minutes)])
+                        fmt_hours(r.minutes), r.note])
     os.replace(tmp, path)
+
+
+def export_records(records, path):
+    """匯出給別人看的 CSV：由舊到新，最後一列是合計。"""
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(EXPORT_FIELDS)
+        for r in sorted(records, key=lambda r: (r.day, r.start)):
+            w.writerow([fmt_date(r.day), WEEKDAYS[r.day.weekday()], fmt_time(r.start),
+                        fmt_time(r.end), fmt_hours(r.minutes), r.note])
+        w.writerow(["合計", "", "", "", fmt_hours(sum(r.minutes for r in records)), ""])
 
 
 # ----------------------------------------------------------------------------
@@ -266,13 +316,15 @@ def pick_font_family(root):
 # ----------------------------------------------------------------------------
 
 class App:
-    BASE_W, BASE_H = 880, 620          # 以這個視窗大小當作 100% 縮放
+    BASE_W, BASE_H = 880, 670          # 以這個視窗大小當作 100% 縮放
     MIN_SCALE, MAX_SCALE = 0.85, 1.6
+    UNDO_LIMIT = 50
     FONT_SIZES = dict(base=11, bold=11, small=10, title=20, big=15)
 
     def __init__(self, root):
         self.root = root
-        self.records = load_records()
+        self.records, self.skipped = load_records()
+        self.undo_stack = []         # [(做了什麼, 做之前的紀錄清單)]
         self.sort_key = "date"       # "date" 或 "hours"
         self.sort_desc = True        # 預設新的在上面
         self.editing = None          # 正在修改的那筆紀錄
@@ -301,8 +353,13 @@ class App:
 
         root.bind("<Configure>", self._on_configure)
         root.bind("<Escape>", lambda e: self.cancel_edit())
+        undo_key = "<Command-z>" if sys.platform == "darwin" else "<Control-z>"
+        root.bind(undo_key, self._on_undo_key)
         root.after(3000, self._poll_theme)
         self.start_entry.focus_set()
+        if self.skipped:
+            self._say(f"資料檔有 {self.skipped} 列看不懂，沒有載入。"
+                      "下次存檔前會先備份原檔。", error=True)
 
     # ---- 版面 ----------------------------------------------------------------
 
@@ -333,6 +390,7 @@ class App:
         self.date_var = tk.StringVar(value=fmt_date(date.today()))
         self.start_var = tk.StringVar()
         self.end_var = tk.StringVar()
+        self.note_var = tk.StringVar()
 
         labels = ("日期", "開始時間", "結束時間", "時數")
         for col, text in enumerate(labels):
@@ -342,8 +400,14 @@ class App:
         self.date_entry = ttk.Entry(self.form, textvariable=self.date_var, font=self.fonts["base"])
         self.start_entry = ttk.Entry(self.form, textvariable=self.start_var, font=self.fonts["base"])
         self.end_entry = ttk.Entry(self.form, textvariable=self.end_var, font=self.fonts["base"])
+        note_row = ttk.Frame(self.form, style="CardInner.TFrame")
+        note_row.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(10, 0))
+        ttk.Label(note_row, text="備註", style="CardMuted.TLabel").pack(side="left", padx=(0, 10))
+        self.note_entry = ttk.Entry(note_row, textvariable=self.note_var, font=self.fonts["base"])
+        self.note_entry.pack(side="left", fill="x", expand=True)
         for col, entry in enumerate((self.date_entry, self.start_entry, self.end_entry)):
             entry.grid(row=1, column=col, sticky="ew", padx=(0, 14))
+        for entry in (self.date_entry, self.start_entry, self.end_entry, self.note_entry):
             entry.bind("<Return>", self.submit)
             entry.bind("<KP_Enter>", self.submit)
 
@@ -358,13 +422,13 @@ class App:
         self.submit_btn.pack(side="right")
 
         self.status = ttk.Label(self.form, text=HINT, style="CardMuted.TLabel")
-        self.status.grid(row=2, column=0, columnspan=5, sticky="w", pady=(10, 0))
+        self.status.grid(row=3, column=0, columnspan=5, sticky="w", pady=(10, 0))
 
         self.start_var.trace_add("write", self._update_preview)
         self.end_var.trace_add("write", self._update_preview)
         self._update_preview()
 
-        # 工具列：月份篩選、排序、修改、刪除
+        # 工具列：月份篩選、排序、匯出、復原、修改、刪除
         bar = self._gap(ttk.Frame(self.outer, style="App.TFrame"), (0, 10))
         bar.pack(fill="x")
         self.month_var = tk.StringVar(value=ALL_MONTHS)
@@ -374,11 +438,15 @@ class App:
         self.month_box.bind("<<ComboboxSelected>>", self._on_month_selected)
         self.sort_btn = ttk.Button(bar, command=self.toggle_direction)
         self.sort_btn.pack(side="left", padx=(10, 0))
-        self.delete_btn = ttk.Button(bar, text="刪除", style="Danger.TButton",
+        self.export_btn = ttk.Button(bar, text="匯出", width=5, command=self.export)
+        self.export_btn.pack(side="left", padx=(10, 0))
+        self.delete_btn = ttk.Button(bar, text="刪除", width=5, style="Danger.TButton",
                                      command=self.delete_selected)
         self.delete_btn.pack(side="right")
-        self.edit_btn = ttk.Button(bar, text="修改", command=self.edit_selected)
+        self.edit_btn = ttk.Button(bar, text="修改", width=5, command=self.edit_selected)
         self.edit_btn.pack(side="right", padx=(0, 10))
+        self.undo_btn = ttk.Button(bar, text="復原", width=5, command=self.undo)
+        self.undo_btn.pack(side="right", padx=(0, 10))
 
         # 底部合計（先放，視窗再小也不會被清單擠掉）
         self.footer = ttk.Label(self.outer, style="Muted.TLabel")
@@ -390,7 +458,7 @@ class App:
         self.table.rowconfigure(0, weight=1)
         self.table.columnconfigure(0, weight=1)
 
-        self.tree = ttk.Treeview(self.table, columns=("date", "time", "hours"),
+        self.tree = ttk.Treeview(self.table, columns=("date", "time", "hours", "note"),
                                  show="headings", selectmode="extended", height=4)
         self.tree.grid(row=0, column=0, sticky="nsew", padx=1, pady=1)
         scroll = ttk.Scrollbar(self.table, orient="vertical", command=self.tree.yview)
@@ -400,9 +468,11 @@ class App:
         self.tree.heading("date", command=lambda: self.sort_by("date"))
         self.tree.heading("time", text="時間")
         self.tree.heading("hours", command=lambda: self.sort_by("hours"))
-        self.tree.column("date", anchor="center", width=260, minwidth=150)
-        self.tree.column("time", anchor="center", width=300, minwidth=170)
-        self.tree.column("hours", anchor="center", width=200, minwidth=110)
+        self.tree.heading("note", text="備註", anchor="w")
+        self.tree.column("date", anchor="center", width=200, minwidth=140)
+        self.tree.column("time", anchor="center", width=220, minwidth=170)
+        self.tree.column("hours", anchor="center", width=130, minwidth=90)
+        self.tree.column("note", anchor="w", width=230, minwidth=100)
 
         self.tree.bind("<Double-1>", self._on_double_click)
         self.tree.bind("<Delete>", lambda e: self.delete_selected())
@@ -413,7 +483,7 @@ class App:
                                style="CardMuted.TLabel")
 
         root.geometry(self._initial_geometry())
-        root.minsize(640, 470)
+        root.minsize(640, 520)
 
     def _initial_geometry(self):
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
@@ -596,7 +666,7 @@ class App:
             iid = self.tree.insert(
                 "", "end", tags=("odd" if i % 2 else "even",),
                 values=(f"{fmt_date(r.day)}（{WEEKDAYS[r.day.weekday()]}）", span,
-                        f"{fmt_hours(r.minutes)} 小時"))
+                        f"{fmt_hours(r.minutes)} 小時", r.note))
             self.row_map[iid] = r
             if r is select:
                 self.tree.selection_set(iid)
@@ -629,6 +699,8 @@ class App:
         n = len(self.tree.selection())
         self.edit_btn.state(["!disabled"] if n == 1 else ["disabled"])
         self.delete_btn.state(["!disabled"] if n >= 1 else ["disabled"])
+        self.undo_btn.state(["!disabled"] if self.undo_stack else ["disabled"])
+        self.export_btn.state(["!disabled"] if self.row_map else ["disabled"])
 
     def _on_month_selected(self, _event=None):
         self.month_box.selection_clear()
@@ -687,37 +759,111 @@ class App:
         if start == end:
             return self._fail("開始和結束時間一樣，算不出時數。", self.end_entry)
 
-        if self.editing is not None:
-            record = self.editing
-            old = (record.day, record.start, record.end)
-            record.day, record.start, record.end = day, start, end
+        record = Record(day, start, end, clean_note(self.note_var.get()))
+        old = self.editing
+        if not self._confirm_overlap(record, old):
+            return
+        if old is None:
+            records, action = self.records + [record], f"新增 {fmt_span(record)}"
         else:
-            record, old = Record(day, start, end), None
-            self.records.append(record)
-
-        if not self._save():
-            if old is None:
-                self.records.remove(record)
-            else:
-                record.day, record.start, record.end = old
+            records = [record if r is old else r for r in self.records]
+            action = f"修改 {fmt_span(old)}"
+        if not self._commit(records, action):
             return
 
-        was_editing = self.editing is not None
         self._leave_edit_mode()
         if self.month_var.get() not in (ALL_MONTHS, record.month_label):
             self.month_var.set(ALL_MONTHS)
         self.refresh(select=record)
 
-        self.date_var.set(fmt_date(day))
-        self.start_var.set("")
-        self.end_var.set("")
-        verb = "已修改" if was_editing else "已新增"
-        self._say(f"{verb}：{fmt_date(day)} {fmt_time(start)} ~ {fmt_time(end)}，"
-                  f"{fmt_hours(record.minutes)} 小時。")
+        self._clear_inputs(day)
+        verb = "已新增" if old is None else "已修改"
+        self._say(f"{verb}：{fmt_span(record)}，{fmt_hours(record.minutes)} 小時。")
         self.start_entry.focus_set()
+
+    def _confirm_overlap(self, record, old):
+        """時段跟別筆重疊時先問一聲。只改備註、時段沒動就不用問。"""
+        if old and (old.day, old.start, old.end) == (record.day, record.start, record.end):
+            return True
+        clash = [r for r in self.records if r is not old and r.overlaps(record)]
+        if not clash:
+            return True
+        lines = "\n".join(fmt_span(r) for r in clash[:5])
+        if len(clash) > 5:
+            lines += f"\n…等 {len(clash)} 筆"
+        return messagebox.askyesno(
+            APP_TITLE, f"這個時段跟已有的紀錄重疊，時數會重複計算：\n\n{lines}\n\n還是要存嗎？",
+            icon="warning", default="no", parent=self.root)
+
+    def _clear_inputs(self, day):
+        self.date_var.set(fmt_date(day))
+        for var in (self.start_var, self.end_var, self.note_var):
+            var.set("")
+
+    def _commit(self, records, action):
+        """換成新的紀錄清單並存檔，存成功才記進復原。存失敗就維持原狀。"""
+        before, self.records = self.records, records
+        if not self._save():
+            self.records = before
+            return False
+        self.undo_stack.append((action, before))
+        del self.undo_stack[:-self.UNDO_LIMIT]
+        return True
+
+    def undo(self):
+        if not self.undo_stack:
+            return
+        action, before = self.undo_stack[-1]
+        current, self.records = self.records, before
+        if not self._save():
+            self.records = current
+            return
+        self.undo_stack.pop()
+        if self.editing is not None and not any(r is self.editing for r in before):
+            self.cancel_edit()
+        self.refresh()
+        self._say(f"已復原：{action}。")
+
+    def _on_undo_key(self, _event=None):
+        # 輸入到一半按 Ctrl+Z 多半是想改字，不要去動已經存好的紀錄
+        typing = isinstance(self.root.focus_get(), ttk.Entry) and any(
+            v.get() for v in (self.start_var, self.end_var, self.note_var))
+        if not typing:
+            self.undo()
+
+    def export(self):
+        """把目前篩選到的紀錄匯出成 CSV。"""
+        rows = self.visible_records()
+        if not rows:
+            return
+        if self.month_var.get() == ALL_MONTHS:
+            scope = "全部"
+        else:
+            scope = f"{rows[0].day.year}-{rows[0].day.month:02d}"
+        name = filedialog.asksaveasfilename(
+            parent=self.root, title="匯出紀錄", defaultextension=".csv",
+            initialfile=f"{DATA_FILE.stem}_{scope}.csv", filetypes=[("CSV 檔案", "*.csv")])
+        if not name:
+            return
+        path = Path(name)
+        if path.resolve() == DATA_FILE.resolve():
+            messagebox.showerror(APP_TITLE, "不能蓋掉程式自己的資料檔，請換一個檔名。",
+                                 parent=self.root)
+            return
+        try:
+            export_records(rows, path)
+        except OSError as exc:
+            messagebox.showerror(
+                APP_TITLE, f"匯出失敗：{exc}\n\n如果「{path.name}」正用 Excel 開著，"
+                "請先關掉再試一次。", parent=self.root)
+            return
+        self._say(f"已匯出 {len(rows)} 筆到 {path.name}。")
 
     def _save(self):
         try:
+            if self.skipped:         # 存檔會蓋掉看不懂的列，先留一份原檔
+                backup_file()
+                self.skipped = 0
             save_records(self.records)
             return True
         except OSError as exc:
@@ -742,6 +888,7 @@ class App:
         self.date_var.set(fmt_date(r.day))
         self.start_var.set(fmt_time(r.start))
         self.end_var.set(fmt_time(r.end))
+        self.note_var.set(r.note)
         self.submit_btn.configure(text="儲存修改")
         self.cancel_btn.pack(side="right", padx=(0, 8))
         self._say("修改中，改完按 Enter 儲存，按 Esc 取消。")
@@ -757,9 +904,7 @@ class App:
         if self.editing is None:
             return
         self._leave_edit_mode()
-        self.start_var.set("")
-        self.end_var.set("")
-        self.date_var.set(fmt_date(date.today()))
+        self._clear_inputs(date.today())
         self._say(HINT)
 
     def delete_selected(self):
@@ -767,22 +912,19 @@ class App:
         if not chosen:
             return
         if len(chosen) == 1:
-            r = chosen[0]
-            what = f"{fmt_date(r.day)} {fmt_time(r.start)} ~ {fmt_time(r.end)} 這筆紀錄"
+            what = f"{fmt_span(chosen[0])} 這筆紀錄"
         else:
             what = f"選取的 {len(chosen)} 筆紀錄"
         if not messagebox.askyesno(APP_TITLE, f"確定要刪除{what}嗎？", parent=self.root):
             return
-        backup = list(self.records)
         ids = {id(r) for r in chosen}
-        self.records = [r for r in self.records if id(r) not in ids]
-        if not self._save():
-            self.records = backup
+        kept = [r for r in self.records if id(r) not in ids]
+        if not self._commit(kept, f"刪除 {len(chosen)} 筆"):
             return
         if self.editing is not None and id(self.editing) in ids:
             self.cancel_edit()
         self.refresh()
-        self._say(f"已刪除 {len(chosen)} 筆。")
+        self._say(f"已刪除 {len(chosen)} 筆，按「復原」可以救回來。")
 
 
 def main():

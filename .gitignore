@@ -1,6 +1,7 @@
 # 個人加班資料，不進版控
 加班紀錄.csv
 加班紀錄.csv.tmp
+加班紀錄_*.csv
 
 __pycache__/
 *.pyc
